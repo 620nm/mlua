@@ -92,7 +92,7 @@ impl LuaString {
 
     /// Get the bytes that make up this string.
     ///
-    /// The returned `BorrowedStr` holds a strong reference to the Lua state to guarantee the
+    /// The returned [`BorrowedBytes`] holds a strong reference to the Lua state to guarantee the
     /// validity of the underlying data. The data will not contain the terminating null byte, but
     /// will contain any null bytes embedded into the Lua string.
     ///
@@ -121,7 +121,30 @@ impl LuaString {
         BorrowedBytes { buf, vref, _lua }
     }
 
-    // Does not return the terminating null byte
+    /// Calls `f` with the bytes of this string without cloning its handle.
+    ///
+    /// As with [`LuaString::as_bytes`], the slice includes embedded null bytes and excludes the
+    /// terminating null byte. The Lua state stays alive throughout `f`, which can return a result
+    /// such as `s.with_bytes(<[u8]>::len)` but cannot return the slice itself.
+    ///
+    /// ```compile_fail
+    /// # fn example(s: &mlua::LuaString) {
+    /// let bytes = s.with_bytes(|bytes| bytes);
+    /// # }
+    /// ```
+    ///
+    /// # Panics
+    ///
+    /// Panics if the Lua instance was destroyed or Luau is suspended during garbage collection.
+    #[inline]
+    pub fn with_bytes<R>(&self, f: impl FnOnce(&[u8]) -> R) -> R {
+        // SAFETY: `self` roots the immutable string and `_lua` keeps its VM alive throughout
+        // the call, including reentry. The callback cannot return a borrow of the slice.
+        let (bytes, _lua) = unsafe { self.to_slice() };
+        f(bytes)
+    }
+
+    // The slice excludes the terminator. Keep both the string slot and the returned Lua alive.
     unsafe fn to_slice(&self) -> (&[u8], Lua) {
         let lua = self.0.lua.upgrade();
         let slice = {

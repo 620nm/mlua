@@ -66,6 +66,25 @@ fn test_string_views() -> Result<()> {
     assert_eq!(empty.to_str()?, "");
     assert_eq!(empty.as_bytes_with_nul(), &[0]);
     assert_eq!(empty.as_bytes(), &[]);
+    assert!(empty.with_bytes(<[u8]>::is_empty));
+
+    Ok(())
+}
+
+#[test]
+fn test_with_bytes_keeps_lua_alive_during_reentry() -> Result<()> {
+    let lua = Lua::new();
+    let weak = lua.weak();
+    let s = lua.create_string(b"\xff\0a\0")?;
+    let len = s.with_bytes(|bytes| -> Result<usize> {
+        drop(lua);
+        weak.upgrade().gc_collect()?;
+        s.with_bytes(|nested| assert_eq!(bytes.as_ptr(), nested.as_ptr()));
+        assert_eq!(bytes, b"\xff\0a\0");
+        Ok(bytes.len())
+    })?;
+    assert_eq!(len, 4);
+    assert!(weak.try_upgrade().is_none());
 
     Ok(())
 }
@@ -175,6 +194,7 @@ fn test_external_string() -> Result<()> {
     let lua = Lua::new();
 
     let s = lua.create_external_string(b"abc\0")?;
+    s.with_bytes(|bytes| assert_eq!(bytes, b"abc\0"));
     assert_eq!(
         s.as_bytes(),
         b"abc\0",
