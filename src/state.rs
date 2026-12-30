@@ -849,7 +849,7 @@ impl Lua {
                 // We don't support GC interrupts since they cannot survive Lua exceptions
                 return;
             }
-            let result = callback_error_ext(state, ptr::null_mut(), false, move |extra, _| {
+            let result = util::callback_error_hook(state, move |extra, _| {
                 let interrupt_cb = (*extra).interrupt_callback.clone();
                 let interrupt_cb = mlua_expect!(interrupt_cb, "no interrupt callback set in interrupt_proc");
                 if XRc::strong_count(&interrupt_cb) > 2 {
@@ -2570,6 +2570,8 @@ impl Deref for LuaGuard {
     }
 }
 
+#[cfg(feature = "luau")]
+mod debugger;
 pub(crate) mod extra;
 mod raw;
 pub(crate) mod util;

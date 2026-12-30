@@ -12,6 +12,11 @@ use std::os::raw::c_int;
 
 use ffi::{lua_Debug, lua_State};
 
+#[cfg(feature = "luau")]
+mod luau;
+#[cfg(feature = "luau")]
+pub use luau::{DebugEvent, DebugVariable, StackFrame};
+
 use crate::function::Function;
 use crate::state::RawLua;
 use crate::util::{StackGuard, assert_stack, linenumber_to_usize, ptr_to_lossy_str, ptr_to_str};

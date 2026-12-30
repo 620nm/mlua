@@ -74,6 +74,8 @@ impl Drop for RawLua {
                 // Reset any callbacks
                 (*ffi::lua_callbacks(self.main_state())).interrupt = None;
                 (*ffi::lua_callbacks(self.main_state())).userthread = None;
+                (*ffi::lua_callbacks(self.main_state())).debugbreak = None;
+                (*ffi::lua_callbacks(self.main_state())).debugstep = None;
             }
 
             ffi::lua_close(self.main_state());
@@ -366,7 +368,7 @@ impl RawLua {
             let _sg = StackGuard::new(state);
             check_stack(state, 3)?;
 
-            let name = name.map(CStr::as_ptr).unwrap_or(ptr::null());
+            let name_ptr = name.map(CStr::as_ptr).unwrap_or(ptr::null());
             let mode = match mode {
                 Some(ChunkMode::Binary) => cstr!("b"),
                 Some(ChunkMode::Text) => cstr!("t"),
@@ -374,10 +376,19 @@ impl RawLua {
             };
             // Luau and Lua 5.2 can trigger an exception during chunk loading.
             let status = protect_lua_mem!(self, 0, 1, |state| {
-                self.load_chunk_inner(state, name, env, mode, source)
+                self.load_chunk_inner(state, name_ptr, env, mode, source)
             })?;
             match status {
-                ffi::LUA_OK => Ok(Function(self.try_pop_ref()?)),
+                ffi::LUA_OK => {
+                    let function = Function(self.try_pop_ref()?);
+                    #[cfg(feature = "luau")]
+                    if (*self.extra.get()).debugger.is_some()
+                        && let Some(name) = name
+                    {
+                        self.track_debug_chunk(name, &function)?;
+                    }
+                    Ok(function)
+                }
                 err => Err(pop_error(state, err)),
             }
         }
