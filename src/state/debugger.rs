@@ -30,6 +30,15 @@ pub(super) struct Debugger {
     sources: FxHashMap<Box<str>, SourceBreakpoints>,
 }
 
+impl Debugger {
+    // One owner in the registry, one for the entire synchronous observation.
+    // The extra reference also protects pending panics in RawLua::try_stack_value.
+    fn observer(&self) -> Option<DebugCallback> {
+        let callback = self.callback.clone()?;
+        (XRc::strong_count(&callback) == 2).then_some(callback)
+    }
+}
+
 #[derive(Clone, Default)]
 struct SourceBreakpoints {
     // A module can return nested closures and discard its top-level function. Pin the
@@ -60,12 +69,9 @@ pub(crate) unsafe fn observe_host_error(state: *mut ffi::lua_State) {
     if extra.is_null() {
         return;
     }
-    let Some(callback) = (*extra).debugger.as_ref().and_then(|d| d.callback.clone()) else {
+    let Some(callback) = (*extra).debugger.as_deref().and_then(Debugger::observer) else {
         return;
     };
-    if XRc::strong_count(&callback) != 2 {
-        return;
-    }
 
     // A failed resume leaves a non-runnable stack. Keep ordinary VM operations
     // on the caller and route inspection only to the stopped thread. Prevent
@@ -94,13 +100,8 @@ unsafe fn dispatch(state: *mut ffi::lua_State, event: DebugEvent) {
     callback_error_hook(state, move |extra, _| {
         // Release the borrow before inspection. The callback can look up values,
         // modify breakpoints and reenter mlua on this same coroutine.
-        let callback = (*extra)
-            .debugger
-            .as_ref()
-            .and_then(|debug| debug.callback.clone());
-        if let Some(callback) = callback
-            && XRc::strong_count(&callback) == 2
-        {
+        let callback = (*extra).debugger.as_deref().and_then(Debugger::observer);
+        if let Some(callback) = callback {
             callback((*extra).lua(), event)?;
         }
         Ok(())
@@ -109,8 +110,7 @@ unsafe fn dispatch(state: *mut ffi::lua_State, event: DebugEvent) {
 
 fn check_idle(lua: &RawLua) -> Result<()> {
     // Luau only permits changing the debug callback slots while the VM is idle.
-    let observing = unsafe { (*lua.extra.get()).debugger.as_ref() }.is_some_and(|d| d.error_thread.is_some());
-    if observing || unsafe { ffi::lua_stackdepth(lua.state()) } != 0 {
+    if lua.in_debug_callback() || unsafe { ffi::lua_stackdepth(lua.state()) } != 0 {
         return Err(Error::runtime("cannot change debug callbacks during execution"));
     }
     Ok(())
@@ -141,6 +141,16 @@ impl Lua {
             (*ffi::lua_callbacks(lua.main_state())).debugstep = Some(on_step);
         }
         Ok(())
+    }
+
+    /// Inspects a native callback synchronously with the debugger's reentry and
+    /// panic-payload protections. Returns `None` without calling `observe` when
+    /// no debug callback is installed or another observation is active.
+    /// The scope ends when `observe` returns or unwinds. Its panics propagate.
+    pub fn with_debug_observer<R>(&self, observe: impl FnOnce() -> R) -> Option<R> {
+        let lua = self.lock();
+        let _observer = unsafe { (*lua.extra.get()).debugger.as_deref() }?.observer()?;
+        Some(observe())
     }
 
     /// Detaches while idle, clearing source breakpoints and releasing tracked chunks.

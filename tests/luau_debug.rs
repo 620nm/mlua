@@ -395,6 +395,54 @@ fn error_inspection_does_not_consume_a_caught_rust_panic() -> Result<()> {
 }
 
 #[test]
+fn native_debug_observer_preserves_caught_panics_across_yield() -> Result<()> {
+    let lua = debug_vm();
+    assert!(
+        lua.with_debug_observer(|| panic!("unattached observer"))
+            .is_none()
+    );
+    lua.set_debug_callback(|_, _| Ok(()))?;
+    let explode = lua.create_function(|_, ()| -> Result<()> { panic!("original panic") })?;
+    let refuse = lua.create_function(|lua, ()| {
+        lua.with_debug_observer(|| {
+            assert!(lua.with_debug_observer(|| panic!("nested observer")).is_none());
+            lua.inspect_stack(1, |frame| -> Result<bool> {
+                let details = local(frame, "details")?;
+                let reason = details.as_table().unwrap().raw_get::<Value>("reason");
+                for read in [reason, local(frame, "saved")] {
+                    assert!(matches!(read, Err(Error::RuntimeError(message))
+                        if message.contains("pending Rust panic")));
+                }
+                Ok(true)
+            })
+            .unwrap()
+        })
+        .expect("attached observer")
+    })?;
+    let f = lua
+        .load(
+            "local fail, refuse = ...
+local details = {}
+local _, saved = pcall(fail)
+details.reason = saved
+coroutine.yield(refuse())
+error(saved)",
+        )
+        .into_function()?;
+    let task = lua.create_thread(f)?;
+    assert!(task.resume::<bool>((explode, refuse))?);
+    // The native observer has exited before the task yields.
+    assert!(
+        lua.with_debug_observer(|| lua.remove_debug_callback())
+            .unwrap()
+            .is_err()
+    );
+    let payload = catch_unwind(AssertUnwindSafe(|| task.resume::<()>(()))).unwrap_err();
+    assert_eq!(payload.downcast_ref::<&str>(), Some(&"original panic"));
+    lua.remove_debug_callback()
+}
+
+#[test]
 fn native_callback_upvalues_are_private() -> Result<()> {
     let lua = debug_vm();
     let native = lua.create_function(|lua, ()| {
