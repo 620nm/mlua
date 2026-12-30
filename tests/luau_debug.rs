@@ -127,6 +127,7 @@ fn steps_and_variables_follow_the_resumed_coroutine() -> Result<()> {
     lua.set_debug_callback(move |lua, event| {
         assert_eq!(lua.current_thread(), stopped);
         match event {
+            DebugEvent::Error => panic!("unexpected task error"),
             DebugEvent::Step => {
                 instructions.fetch_add(1, Ordering::Relaxed);
             }
@@ -150,16 +151,20 @@ fn steps_and_variables_follow_the_resumed_coroutine() -> Result<()> {
     Ok(())
 }
 
-#[test]
-fn pending_breakpoint_stops_inside_required_module() -> Result<()> {
-    let lua = debug_vm();
+fn required_module_name() -> String {
     let module = Path::new(".")
         .join("tests")
         .join("luau")
         .join("require")
         .join("without_config")
         .join("module");
-    let name = format!("@{}", module.display());
+    format!("@{}", module.display())
+}
+
+#[test]
+fn pending_breakpoint_stops_inside_required_module() -> Result<()> {
+    let lua = debug_vm();
+    let name = required_module_name();
     assert_eq!(lua.set_breakpoint(&name, 2, true)?, None);
     let hits = Arc::new(AtomicUsize::new(0));
     let count = hits.clone();
@@ -234,6 +239,158 @@ fn failed_breakpoint_removal_can_be_retried() -> Result<()> {
         }
         assert_eq!(f.call::<i32>(())?, 42);
     }
+    Ok(())
+}
+
+#[test]
+fn error_observers_see_live_frames_and_preserve_guest_failures() -> Result<()> {
+    let lua = debug_vm();
+    let fail = "local offset = ...
+local function fail(argument)
+    local saved = { value = argument + offset }
+    error('guest fault')
+end";
+    let uncaught = lua
+        .load(format!("{fail}\nreturn fail(4)"))
+        .set_name("@fault")
+        .into_function()?;
+    let caught = lua
+        .load(format!("{fail}\nreturn pcall(fail, 4)"))
+        .set_name("@fault")
+        .into_function()?;
+    let failed_task = lua.create_thread(uncaught.clone())?;
+    let caught_task = lua.create_thread(caught.clone())?;
+    let expected = [lua.current_thread(), failed_task.clone()];
+    let entries = Arc::new(AtomicUsize::new(0));
+    let entered = entries.clone();
+    let hits = Arc::new(AtomicUsize::new(0));
+    let count = hits.clone();
+    lua.set_debug_callback(move |lua, event| {
+        let index = entered.fetch_add(1, Ordering::Relaxed);
+        assert_eq!(event, DebugEvent::Error);
+        assert_eq!(lua.current_thread(), expected[index]);
+        assert!(lua.remove_debug_callback().is_err());
+        let mut level = 0;
+        let mut found = None;
+        lua.walk_stack(|frame| {
+            if frame.name == Some("fail") && frame.source == Some("@fault") {
+                assert_eq!(frame.current_line, Some(4));
+                found = Some(level);
+            }
+            level += 1;
+        });
+        let level = found.unwrap();
+        assert!(lua.traceback(None, level)?.to_str()?.contains("fault:4:"));
+        lua.inspect_stack(level, |frame| -> Result<()> {
+            assert_eq!(frame.argument(1)?, Some(Value::Integer(4)));
+            assert_eq!(frame.upvalue(1)?.unwrap().value, Value::Integer(3));
+            let saved = local(frame, "saved")?;
+            assert_eq!(saved.as_table().unwrap().raw_get::<i32>("value")?, 7);
+            Ok(())
+        })
+        .unwrap()?;
+        // Assertions inside an error observer cannot replace the guest failure.
+        // Only count fully checked frames, and verify the count outside the VM.
+        count.fetch_add(1, Ordering::Relaxed);
+        if index == 1 {
+            panic!("debug observer panic");
+        }
+        Err(Error::runtime("debug observer error"))
+    })?;
+
+    let main_error = uncaught.call::<()>(3).unwrap_err();
+    assert!(main_error.to_string().contains("guest fault"));
+    assert_eq!(hits.load(Ordering::Relaxed), 1);
+    let task_error = failed_task.resume::<()>(3).unwrap_err();
+    assert!(task_error.to_string().contains("guest fault"));
+    assert_eq!(hits.load(Ordering::Relaxed), 2);
+    let (ok, message) = caught.call::<(bool, String)>(3)?;
+    assert!(!ok && message.contains("guest fault"));
+    let (ok, message) = caught_task.resume::<(bool, String)>(3)?;
+    assert!(!ok && message.contains("guest fault"));
+
+    let readonly = lua.create_table()?;
+    readonly.set_readonly(true);
+    assert!(readonly.raw_insert(1, 42).is_err());
+    assert_eq!(entries.load(Ordering::Relaxed), 2);
+    assert_eq!(hits.load(Ordering::Relaxed), 2);
+    lua.remove_debug_callback()?;
+    assert_eq!(lua.load("return 42").call::<i32>(())?, 42);
+    Ok(())
+}
+
+#[test]
+fn errors_in_required_modules_keep_the_faulting_frame() -> Result<()> {
+    let lua = debug_vm();
+    let dependency = lua
+        .load("return require('./tests/luau/require/without_config/dependency')")
+        .set_name("@debug_driver.rs")
+        .call::<Table>(())?;
+    // The module appends its own result to the cached dependency on line 2.
+    dependency.set_readonly(true);
+    let name = required_module_name();
+    let checked = Arc::new(AtomicUsize::new(0));
+    let count = checked.clone();
+    lua.set_debug_callback(move |lua, event| {
+        assert_eq!(event, DebugEvent::Error);
+        for level in 0.. {
+            let Some(found) = lua.inspect_stack(level, |frame| -> Result<bool> {
+                if frame.source().source.as_deref() != Some(name.as_str()) {
+                    return Ok(false);
+                }
+                assert_eq!(frame.current_line(), Some(2));
+                assert_eq!(local(frame, "result")?, Value::Table(dependency.clone()));
+                Ok(true)
+            }) else {
+                break;
+            };
+            if found? {
+                count.fetch_add(1, Ordering::Relaxed);
+                break;
+            }
+        }
+        Ok(())
+    })?;
+    let failure = lua
+        .load("return require('./tests/luau/require/without_config/module')")
+        .set_name("@debug_driver.rs")
+        .call::<Table>(())
+        .unwrap_err();
+    assert!(failure.to_string().contains("readonly"));
+    assert_eq!(checked.load(Ordering::Relaxed), 1);
+    Ok(())
+}
+
+#[test]
+fn error_inspection_does_not_consume_a_caught_rust_panic() -> Result<()> {
+    let lua = debug_vm();
+    let explode = lua.create_function(|_, ()| -> Result<()> { panic!("original panic") })?;
+    let f = lua
+        .load("local _, saved = pcall(...)\nerror(saved)")
+        .set_name("@panic")
+        .into_function()?;
+    let checked = Arc::new(AtomicUsize::new(0));
+    let count = checked.clone();
+    lua.set_debug_callback(move |lua, event| {
+        assert_eq!(event, DebugEvent::Error);
+        for level in 0.. {
+            let Some(found) = lua.inspect_stack(level, |frame| {
+                frame.source().source.as_deref() == Some("@panic")
+                    && matches!(local(frame, "saved"), Err(Error::RuntimeError(message))
+                        if message.contains("pending Rust panic"))
+            }) else {
+                break;
+            };
+            if found {
+                count.fetch_add(1, Ordering::Relaxed);
+                break;
+            }
+        }
+        Ok(())
+    })?;
+    let payload = catch_unwind(AssertUnwindSafe(|| f.call::<()>(explode))).unwrap_err();
+    assert_eq!(payload.downcast_ref::<&str>(), Some(&"original panic"));
+    assert_eq!(checked.load(Ordering::Relaxed), 1);
     Ok(())
 }
 

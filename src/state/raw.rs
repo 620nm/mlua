@@ -984,6 +984,12 @@ impl RawLua {
                 match get_internal_userdata::<WrappedFailure>(state, idx, failure_mt_ptr).as_mut() {
                     Some(WrappedFailure::Error(err)) => Value::Error(Box::new(err.clone())),
                     Some(WrappedFailure::Panic(panic)) => {
+                        // A debugger may encounter a caught panic in a variable or table.
+                        // Leave the original payload for the protected call to propagate.
+                        #[cfg(feature = "luau")]
+                        if self.in_debug_callback() {
+                            return Err(Error::runtime("cannot inspect a pending Rust panic"));
+                        }
                         if let Some(panic) = panic.take() {
                             resume_unwind(panic);
                         }

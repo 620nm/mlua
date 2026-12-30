@@ -10,13 +10,18 @@ use crate::value::Value;
 
 use super::Debug;
 
-/// The instruction about to execute in a [`Lua::set_debug_callback`] hook.
+/// The reason for a [`Lua::set_debug_callback`] stop.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DebugEvent {
     /// The first executable instruction on a patched line.
     Breakpoint,
     /// An instruction reached while single stepping.
     Step,
+    /// A failed host call or coroutine resume. Errors handled entirely by guest
+    /// `pcall` or `xpcall` do not reach the host. Skip native frames to find the
+    /// fault site. Observer errors and panics are discarded to preserve the
+    /// original failure.
+    Error,
 }
 
 /// A local or captured variable read from a Luau frame.
@@ -44,19 +49,19 @@ pub struct StackFrame<'a> {
 }
 
 impl Lua {
-    /// Visits the running stack from innermost frame to caller without pushing
-    /// values or allocating. Suitable for sampling inside [`Lua::set_interrupt`].
+    /// Visits frames from innermost to caller. Sampling a running thread in
+    /// [`Lua::set_interrupt`] pushes no values and allocates no memory.
     /// Each name is borrowed only for the visit. Invalid UTF-8 yields `None`.
     pub fn walk_stack(&self, mut visit: impl FnMut(&StackFrame<'_>)) {
         let lua = self.lock();
-        let state = lua.state();
+        let state = lua.debug_state();
         unsafe {
             let mut ar: ffi::lua_Debug = mem::zeroed();
             for level in 0..ffi::lua_stackdepth(state) {
                 if ffi::lua_getinfo(state, level, cstr!("sln"), &mut ar) == 0 {
                     break;
                 }
-                // Source and name refer to the active function, rooted by its call frame.
+                let _pin = Debug::new(&lua, level, &mut ar).pin_stopped_function();
                 visit(&StackFrame {
                     name: ptr_to_str(ar.name),
                     source: ptr_to_str(ar.source),
@@ -72,7 +77,25 @@ impl Lua {
 /// Read variables during a debug stop, where Luau reserves and restores stack space.
 /// For high-frequency interrupts prefer [`Lua::walk_stack`]. Pushing values onto
 /// a running frame may grow its register window until the function returns.
+/// Reads of caught Rust panics fail without consuming their payloads.
 impl Debug<'_> {
+    // Another thread could close a failed coroutine during a nested Lua call.
+    // Pin its function so borrowed frame names remain valid for the visitor.
+    pub(crate) fn pin_stopped_function(&self) -> Option<crate::Function> {
+        (self.state != self.lua.state()).then(|| self.function())
+    }
+
+    unsafe fn pop_variable(&self) -> Result<Value> {
+        let active = self.lua.state();
+        if self.state == active {
+            return self.lua.try_pop_value();
+        }
+        let _sg = StackGuard::new(active);
+        check_stack(active, 2)?;
+        ffi::lua_xmove(self.state, active, 1);
+        self.lua.try_pop_value()
+    }
+
     /// Returns the current value of a one-based parameter, followed by varargs.
     /// An absent argument index is distinct from a parameter containing [`Value::Nil`].
     pub fn argument(&self, index: usize) -> Result<Option<Value>> {
@@ -84,7 +107,7 @@ impl Debug<'_> {
             if ffi::lua_getargument(self.state, self.level, index) == 0 {
                 return Ok(None);
             }
-            self.lua.try_pop_value().map(Some)
+            self.pop_variable().map(Some)
         }
     }
 
@@ -118,7 +141,7 @@ impl Debug<'_> {
     }
 
     fn variable_index(&self, index: usize) -> Result<Option<c_int>> {
-        if self.state != self.lua.state() {
+        if self.state != self.lua.debug_state() {
             return Err(Error::runtime("debug frame belongs to another coroutine"));
         }
         // Space for the frame function, value and any userdata metatable check.
@@ -132,7 +155,7 @@ impl Debug<'_> {
         };
         Ok(Some(DebugVariable {
             name: name.into_owned().into_boxed_str(),
-            value: self.lua.try_pop_value()?,
+            value: self.pop_variable()?,
         }))
     }
 }

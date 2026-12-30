@@ -3,18 +3,20 @@
 use std::collections::BTreeSet;
 use std::ffi::CStr;
 use std::os::raw::c_int;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::ptr::NonNull;
 
 use rustc_hash::FxHashMap;
 
 use crate::debug::DebugEvent;
 use crate::error::{Error, Result};
 use crate::function::Function;
-use crate::thread::Thread;
+use crate::thread::{Thread, ThreadEventGuard};
 use crate::types::{MaybeSend, XRc};
 use crate::util::{StackGuard, check_stack, linenumber_to_usize};
 
 use super::util::callback_error_hook;
-use super::{Lua, RawLua};
+use super::{ExtraData, Lua, RawLua};
 
 #[cfg(feature = "send")]
 type DebugCallback = XRc<dyn Fn(&Lua, DebugEvent) -> Result<()> + Send>;
@@ -24,6 +26,7 @@ type DebugCallback = XRc<dyn Fn(&Lua, DebugEvent) -> Result<()>>;
 #[derive(Default)]
 pub(super) struct Debugger {
     callback: Option<DebugCallback>,
+    error_thread: Option<NonNull<ffi::lua_State>>,
     sources: FxHashMap<Box<str>, SourceBreakpoints>,
 }
 
@@ -41,6 +44,50 @@ unsafe extern "C-unwind" fn on_break(state: *mut ffi::lua_State, _: *mut ffi::lu
 
 unsafe extern "C-unwind" fn on_step(state: *mut ffi::lua_State, _: *mut ffi::lua_Debug) {
     dispatch(state, DebugEvent::Step);
+}
+
+// Use host traceback boundaries only. Luau's protected-error hook retains a
+// CallInfo pointer across callbacks, which garbage collection can invalidate.
+// Never raise into a VM already handling a failure.
+pub(crate) unsafe fn observe_host_error(state: *mut ffi::lua_State) {
+    if (*ffi::lua_callbacks(state)).debugbreak.is_none()
+        || ffi::lua_stackdepth(state) == 0
+        || ffi::lua_checkstack(state, 1) == 0
+    {
+        return;
+    }
+    let extra = ExtraData::get(state);
+    if extra.is_null() {
+        return;
+    }
+    let Some(callback) = (*extra).debugger.as_ref().and_then(|d| d.callback.clone()) else {
+        return;
+    };
+    if XRc::strong_count(&callback) != 2 {
+        return;
+    }
+
+    // A failed resume leaves a non-runnable stack. Keep ordinary VM operations
+    // on the caller and route inspection only to the stopped thread. Prevent
+    // reset/resume from invalidating that thread while the observer is active.
+    let lua = (*extra).raw_lua();
+    if !lua.thread_event_state().is_null() {
+        return;
+    }
+    let _guard = ThreadEventGuard::new(lua, state);
+    if let Some(debugger) = (*extra).debugger.as_mut() {
+        debugger.error_thread = NonNull::new(state);
+    }
+    let failure = catch_unwind(AssertUnwindSafe(|| {
+        let _ = callback(lua.lua(), DebugEvent::Error);
+    }));
+    if let Some(debugger) = (*extra).debugger.as_mut() {
+        debugger.error_thread = None;
+    }
+    // A user-defined panic payload may itself panic when dropped.
+    if let Err(payload) = failure {
+        catch_unwind(AssertUnwindSafe(|| drop(payload))).unwrap_or_else(std::mem::forget);
+    }
 }
 
 unsafe fn dispatch(state: *mut ffi::lua_State, event: DebugEvent) {
@@ -62,7 +109,8 @@ unsafe fn dispatch(state: *mut ffi::lua_State, event: DebugEvent) {
 
 fn check_idle(lua: &RawLua) -> Result<()> {
     // Luau only permits changing the debug callback slots while the VM is idle.
-    if unsafe { ffi::lua_stackdepth(lua.state()) } != 0 {
+    let observing = unsafe { (*lua.extra.get()).debugger.as_ref() }.is_some_and(|d| d.error_thread.is_some());
+    if observing || unsafe { ffi::lua_stackdepth(lua.state()) } != 0 {
         return Err(Error::runtime("cannot change debug callbacks during execution"));
     }
     Ok(())
@@ -77,7 +125,7 @@ fn breakpoint_line(line: usize) -> Result<c_int> {
 
 impl Lua {
     /// Installs a VM-wide callback while idle. Inspect stops with [`Lua::inspect_stack`].
-    /// Nested events are suppressed. Errors and panics return through the protected call.
+    /// Nested events are suppressed. See [`DebugEvent::Error`] for error observation.
     /// Use debug level 2 for names and optimization level 1 to prevent inlining.
     /// Native attributes and header directives may override the optimization level.
     pub fn set_debug_callback<F>(&self, callback: F) -> Result<()>
@@ -195,7 +243,7 @@ impl Lua {
     /// a thread. A breakpoint instruction emits only [`DebugEvent::Breakpoint`].
     pub fn set_single_step(&self, enabled: bool) {
         let lua = self.lock();
-        unsafe { ffi::lua_singlestep(lua.state(), enabled.into()) }
+        unsafe { ffi::lua_singlestep(lua.debug_state(), enabled.into()) }
     }
 }
 
@@ -232,6 +280,18 @@ impl Function {
 }
 
 impl RawLua {
+    pub(super) fn in_debug_callback(&self) -> bool {
+        unsafe { (*self.extra.get()).debugger.as_ref() }
+            .and_then(|d| d.callback.as_ref())
+            .is_some_and(|callback| XRc::strong_count(callback) > 1)
+    }
+
+    pub(crate) fn debug_state(&self) -> *mut ffi::lua_State {
+        unsafe { (*self.extra.get()).debugger.as_ref() }
+            .and_then(|d| d.error_thread)
+            .map_or_else(|| self.state(), NonNull::as_ptr)
+    }
+
     pub(super) unsafe fn track_debug_chunk(&self, name: &CStr, function: &Function) -> Result<()> {
         let Ok(name) = name.to_str() else {
             return Ok(());

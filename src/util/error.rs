@@ -163,7 +163,7 @@ unsafe fn push_protected_cfunctions(state: *mut ffi::lua_State, f: ffi::lua_CFun
     #[cfg(any(feature = "lua51", feature = "luajit"))]
     if !MemoryState::get(state).is_null() {
         MemoryState::relax_limit_with(state, || {
-            ffi::lua_pushcfunction(state, error_traceback);
+            ffi::lua_pushcfunction(state, traceback::<false>);
             ffi::lua_pushcfunction(state, f);
         });
         return Ok(());
@@ -176,7 +176,7 @@ unsafe fn push_protected_cfunctions(state: *mut ffi::lua_State, f: ffi::lua_CFun
         let f = ffi::lua_tolightuserdata(state, -1) as *const ffi::lua_CFunction;
         ffi::lua_pop(state, 1);
 
-        ffi::lua_pushcfunction(state, error_traceback);
+        ffi::lua_pushcfunction(state, traceback::<false>);
         ffi::lua_rawsetp(
             state,
             ffi::LUA_REGISTRYINDEX,
@@ -213,7 +213,7 @@ unsafe fn push_protected_cfunctions(state: *mut ffi::lua_State, f: ffi::lua_CFun
 #[inline]
 unsafe fn push_protected_cfunctions(state: *mut ffi::lua_State, f: ffi::lua_CFunction) -> Result<()> {
     MemoryState::relax_limit_with(state, || {
-        ffi::lua_pushcfunction(state, error_traceback);
+        ffi::lua_pushcfunction(state, traceback::<false>);
         ffi::lua_pushcfunction(state, f);
     });
     Ok(())
@@ -315,7 +315,13 @@ where
     }
 }
 
+// Only Function::call uses this handler. Internal protected API calls must not
+// publish their private C trampolines as inspectable guest error frames.
 pub(crate) unsafe extern "C-unwind" fn error_traceback(state: *mut ffi::lua_State) -> c_int {
+    traceback::<true>(state)
+}
+
+unsafe extern "C-unwind" fn traceback<const HOST_CALL: bool>(state: *mut ffi::lua_State) -> c_int {
     // Luau calls error handler for memory allocation errors, skip it
     // See https://github.com/luau-lang/luau/issues/880
     #[cfg(feature = "luau")]
@@ -329,6 +335,15 @@ pub(crate) unsafe extern "C-unwind" fn error_traceback(state: *mut ffi::lua_Stat
         return 1;
     }
 
+    #[cfg(feature = "luau")]
+    if HOST_CALL {
+        // A debugger can obtain this function via Debug::function and call it
+        // without an error object.
+        if ffi::lua_gettop(state) == 0 {
+            return 0;
+        }
+        crate::state::observe_host_error(state);
+    }
     if get_internal_userdata::<WrappedFailure>(state, -1, ptr::null()).is_null() {
         let s = ffi::luaL_tolstring(state, -1, ptr::null_mut());
         if ffi::lua_checkstack(state, ffi::LUA_TRACEBACK_STACK) != 0 {
@@ -345,6 +360,8 @@ pub(crate) unsafe fn error_traceback_thread(state: *mut ffi::lua_State, thread: 
     // Move error object to the main thread to safely call `__tostring` metamethod if present
     ffi::lua_xmove(thread, state, 1);
 
+    #[cfg(feature = "luau")]
+    crate::state::observe_host_error(thread);
     if get_internal_userdata::<WrappedFailure>(state, -1, ptr::null()).is_null() {
         let s = ffi::luaL_tolstring(state, -1, ptr::null_mut());
         if ffi::lua_checkstack(state, ffi::LUA_TRACEBACK_STACK) != 0 {

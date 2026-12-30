@@ -1060,11 +1060,14 @@ impl Lua {
                 return None;
             }
             #[cfg(feature = "luau")]
-            if ffi::lua_getinfo(lua.state(), level, cstr!(""), &mut ar) == 0 {
+            if ffi::lua_getinfo(lua.debug_state(), level, cstr!(""), &mut ar) == 0 {
                 return None;
             }
 
-            Some(f(&Debug::new(&lua, level, &mut ar)))
+            let frame = Debug::new(&lua, level, &mut ar);
+            #[cfg(feature = "luau")]
+            let _pin = frame.pin_stopped_function();
+            Some(f(&frame))
         }
     }
 
@@ -1076,14 +1079,19 @@ impl Lua {
         let lua = self.lock();
         unsafe {
             check_stack(lua.state(), 3)?;
+            #[cfg(feature = "luau")]
+            let target = lua.debug_state();
+            #[cfg(not(feature = "luau"))]
+            let target = lua.state();
             protect_lua!(lua.state(), 0, 1, |state| {
                 let msg = match msg {
                     Some(s) => ffi::lua_pushlstring(state, s.as_ptr() as *const c_char, s.len()),
                     None => ptr::null(),
                 };
-                // `protect_lua` adds its own call frame, leave room for Lua's internal increment.
-                let level = level.saturating_add(1).min((c_int::MAX - 1) as usize) as c_int;
-                ffi::luaL_traceback(state, state, msg, level);
+                // Only the active thread has the extra `protect_lua` frame.
+                let skip = usize::from(state == target);
+                let level = level.saturating_add(skip).min((c_int::MAX - 1) as usize) as c_int;
+                ffi::luaL_traceback(state, target, msg, level);
             })?;
             Ok(LuaString(lua.try_pop_ref()?))
         }
@@ -1868,6 +1876,9 @@ impl Lua {
     /// this will be whatever Lua thread called the callback.
     pub fn current_thread(&self) -> Thread {
         let lua = self.lock();
+        #[cfg(feature = "luau")]
+        let state = lua.debug_state();
+        #[cfg(not(feature = "luau"))]
         let state = lua.state();
         unsafe {
             // If this thread is implicit (created by `call_async`), return the root user-owned
@@ -1883,7 +1894,8 @@ impl Lua {
             let _sg = StackGuard::new(state);
             assert_stack(state, 1);
             ffi::lua_pushthread(state);
-            Thread(lua.pop_ref(), state)
+            ffi::lua_xmove(state, lua.ref_thread(), 1);
+            Thread(lua.pop_ref_thread(), state)
         }
     }
 
@@ -2572,6 +2584,8 @@ impl Deref for LuaGuard {
 
 #[cfg(feature = "luau")]
 mod debugger;
+#[cfg(feature = "luau")]
+pub(crate) use debugger::observe_host_error;
 pub(crate) mod extra;
 mod raw;
 pub(crate) mod util;

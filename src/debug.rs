@@ -38,6 +38,9 @@ pub struct Debug<'a> {
 impl<'a> Debug<'a> {
     pub(crate) fn new(lua: &'a RawLua, level: c_int, ar: *mut lua_Debug) -> Self {
         Debug {
+            #[cfg(feature = "luau")]
+            state: lua.debug_state(),
+            #[cfg(not(feature = "luau"))]
             state: lua.state(),
             lua,
             ar,
